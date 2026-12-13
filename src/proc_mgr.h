@@ -7,8 +7,11 @@ typedef struct {
     pid_t pid;
     uint64_t start_key;
     uint64_t cpu_ticks;
+    uint64_t disk_bytes;
+    uint64_t wkups;
     char app_bundle[64];
     bool metrics_available;
+    bool rusage_available;
 } ProcCacheEntry;
 
 typedef struct {

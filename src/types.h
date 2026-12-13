@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+#define MHTOP_HIST_LEN 40
+
 typedef struct {
     char brand[128];
     int p_cores;
@@ -50,6 +52,14 @@ typedef struct {
 } PowerStats;
 
 typedef struct {
+    double cpu[MHTOP_HIST_LEN];
+    double gpu[MHTOP_HIST_LEN];
+    double mem[MHTOP_HIST_LEN];
+    int count;
+    int head;
+} MetricHistory;
+
+typedef struct {
     pid_t pid;
     pid_t ppid;
     uid_t uid;
@@ -60,7 +70,10 @@ typedef struct {
     uint64_t cpu_ticks;
     double cpu_pct;
     uint64_t mem_bytes;
+    double disk_bps;
+    double wkups_per_sec;
     bool is_rosetta;
+    bool prevents_sleep;
     bool metrics_available;
     int tree_depth;
 } ProcInfo;
@@ -68,6 +81,7 @@ typedef struct {
 typedef enum {
     SORT_CPU = 0,
     SORT_MEM,
+    SORT_DISK,
     SORT_PID,
     SORT_NAME
 } SortField;
@@ -79,6 +93,8 @@ typedef struct {
     bool filter_editing;
     char filter[64];
     bool show_help;
+    bool show_inspect;
+    bool frozen;
     bool kill_prompt;
     bool view_dirty;
     int selected;

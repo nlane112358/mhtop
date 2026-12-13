@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <locale.h>
 #include <ncurses.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -38,6 +39,7 @@ void ui_init(UiState *ui, int refresh_ms) {
     ui->refresh_ms = refresh_ms;
     ui->view_dirty = true;
 
+    setlocale(LC_ALL, "");
     initscr();
     cbreak();
     noecho();
@@ -91,9 +93,9 @@ static void format_uptime(uint64_t seconds, char *buf, size_t len) {
 }
 
 static void draw_help_modal(void) {
-    int height = LINES < 17 ? LINES - 2 : 15;
+    int height = LINES < 20 ? LINES - 2 : 18;
     int width = COLS < 62 ? COLS - 2 : 58;
-    if (height < 7 || width < 28) return;
+    if (height < 8 || width < 32) return;
 
     int y = (LINES - height) / 2;
     int x = (COLS - width) / 2;
@@ -107,10 +109,14 @@ static void draw_help_modal(void) {
     const char *help[] = {
         "j / k / Arrows   Move selection",
         "g / G            Jump to top / bottom",
-        "c / m / p / n    Sort by CPU / Mem / PID / Name",
+        "c/m/d/p/n        Sort by CPU / Mem / Disk / PID / Name",
+        "FLG: R2 = Rosetta, S = prevents idle sleep",
         "r                Reverse sort order",
         "t                Toggle process tree view",
         "/                Filter name, .app, user, or PID",
+        "Enter / i        Inspect selected process",
+        "f                Freeze or resume live samples",
+        "+ / -            Faster or slower refresh interval",
         "K                Pick TERM / KILL / STOP / CONT",
         "?                Close this help screen",
         "q                Quit"
@@ -121,9 +127,93 @@ static void draw_help_modal(void) {
     for (int i = 0; i < lines; i++) {
         mvwaddnstr(win, i + 3, 2, help[i], width - 4);
     }
-    if (height >= 14) {
+    if (height >= 16) {
         mvwaddnstr(win, height - 2, 2, "Press any key to close...", width - 4);
     }
+    wrefresh(win);
+    delwin(win);
+}
+
+static void format_rate(double bytes_per_sec, char *buf, size_t len) {
+    if (bytes_per_sec >= 1048576.0) {
+        snprintf(buf, len, "%5.1fM", bytes_per_sec / 1048576.0);
+    } else if (bytes_per_sec >= 1024.0) {
+        snprintf(buf, len, "%5.0fK", bytes_per_sec / 1024.0);
+    } else if (bytes_per_sec >= 1.0) {
+        snprintf(buf, len, "%5.0fB", bytes_per_sec);
+    } else {
+        snprintf(buf, len, "%6s", "0");
+    }
+}
+
+static void draw_sparkline(int y, int x, const double *ring, int count,
+                           int head, int width, int color) {
+    static const char *blocks[] = {"▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"};
+    if (!ring || y < 0 || y >= LINES || x < 0 || x >= COLS || width <= 0) return;
+    if (width > COLS - x) width = COLS - x;
+    if (width <= 0) return;
+    if (count < 0) count = 0;
+    if (count > MHTOP_HIST_LEN) count = MHTOP_HIST_LEN;
+    head %= MHTOP_HIST_LEN;
+    if (head < 0) head += MHTOP_HIST_LEN;
+
+    int show = count < width ? count : width;
+    int start = (head - show + MHTOP_HIST_LEN) % MHTOP_HIST_LEN;
+    move(y, x);
+    attron(COLOR_PAIR(color));
+    for (int i = 0; i < width - show; i++) addch(' ');
+    for (int i = 0; i < show; i++) {
+        double value = ring[(start + i) % MHTOP_HIST_LEN];
+        if (value < 0.0) value = 0.0;
+        if (value > 100.0) value = 100.0;
+        int block = (int)((value / 100.0) * 7.0 + 0.5);
+        if (block < 0) block = 0;
+        if (block > 7) block = 7;
+        addstr(blocks[block]);
+    }
+    attroff(COLOR_PAIR(color));
+}
+
+static void draw_inspect_modal(const ProcInfo *proc, const ProcDetail *detail) {
+    if (!proc || !detail) return;
+    int height = LINES > 24 ? 20 : LINES - 2;
+    int width = COLS > 86 ? 80 : COLS - 4;
+    if (height < 12 || width < 44) return;
+
+    int y = (LINES - height) / 2;
+    int x = (COLS - width) / 2;
+    int inner_width = width - 4;
+    WINDOW *win = newwin(height, width, y, x);
+    if (!win) return;
+    box(win, 0, 0);
+
+    wattron(win, A_BOLD);
+    mvwprintw(win, 1, 2, "Process Inspector — PID %d (%s)%s",
+              proc->pid, proc->name,
+              proc->prevents_sleep ? " [Preventing Sleep]" : "");
+    wattroff(win, A_BOLD);
+    mvwprintw(win, 2, 2, "User: %-12s Threads: %d Wakeups/s: %.1f FDs: %d",
+              proc->user, proc->threads, proc->wkups_per_sec, detail->total_fds);
+    mvwprintw(win, 4, 2, "Exec: %.*s", inner_width - 6,
+              detail->exec_path[0] ? detail->exec_path : "(restricted)");
+    mvwprintw(win, 5, 2, "CWD:  %.*s", inner_width - 6,
+              detail->cwd[0] ? detail->cwd : "(restricted)");
+    mvwprintw(win, 6, 2, "Args: %.*s", inner_width - 6,
+              detail->cmdline[0] ? detail->cmdline : "(restricted)");
+
+    wattron(win, A_BOLD);
+    mvwprintw(win, 8, 2, "Open IP Sockets (%d shown):", detail->socket_count);
+    wattroff(win, A_BOLD);
+    int max_socket_rows = height - 11;
+    if (detail->socket_count == 0) {
+        mvwprintw(win, 9, 4, "(none or restricted; try running as root)");
+    } else {
+        for (int i = 0; i < detail->socket_count && i < max_socket_rows; i++) {
+            mvwprintw(win, 9 + i, 4, "%.*s", inner_width - 4,
+                      detail->sockets[i]);
+        }
+    }
+    mvwprintw(win, height - 2, 2, "Esc / Enter / i closes this panel");
     wrefresh(win);
     delwin(win);
 }
@@ -161,7 +251,8 @@ void ui_sync_selection(UiState *ui, const ProcInfo *procs, int nprocs) {
 
 void ui_render(UiState *ui, const CpuInfo *cpu, const GpuStats *gpu,
                const MemStats *mem, const PowerStats *pwr,
-               const ProcInfo *procs, int nprocs, int total_procs) {
+               const MetricHistory *hist, const ProcInfo *procs,
+               int nprocs, int total_procs, const ProcDetail *detail) {
     ui_sync_selection(ui, procs, nprocs);
     if (LINES < 8 || COLS < 48) {
         erase();
@@ -178,13 +269,15 @@ void ui_render(UiState *ui, const CpuInfo *cpu, const GpuStats *gpu,
     attron(A_BOLD);
     if (cpu->p_cores > 0 && cpu->e_cores > 0) {
         print_at(row, 1, COLS - 2,
-                 "mhtop | %s (%dP+%dE) | Up %s | Load %.2f %.2f %.2f",
-                 cpu->brand, cpu->p_cores, cpu->e_cores, uptime,
+                 "mhtop%s | %s (%dP+%dE) | Up %s | %.1fs | Load %.2f %.2f %.2f",
+                 ui->frozen ? " [FROZEN]" : "", cpu->brand,
+                 cpu->p_cores, cpu->e_cores, uptime, ui->refresh_ms / 1000.0,
                  cpu->loadavg[0], cpu->loadavg[1], cpu->loadavg[2]);
     } else {
         print_at(row, 1, COLS - 2,
-                 "mhtop | %s (%u cores) | Up %s | Load %.2f %.2f %.2f",
-                 cpu->brand, cpu->core_count, uptime,
+                 "mhtop%s | %s (%u cores) | Up %s | %.1fs | Load %.2f %.2f %.2f",
+                 ui->frozen ? " [FROZEN]" : "", cpu->brand,
+                 cpu->core_count, uptime, ui->refresh_ms / 1000.0,
                  cpu->loadavg[0], cpu->loadavg[1], cpu->loadavg[2]);
     }
     attroff(A_BOLD);
@@ -287,6 +380,22 @@ void ui_render(UiState *ui, const CpuInfo *cpu, const GpuStats *gpu,
                  (double)mem->swap_total / 1073741824.0,
                  nprocs, total_procs, ui->tree_mode ? "Tree" : "Flat");
     }
+    row++;
+    if (hist && hist->count > 0 && COLS >= 64 && row < LINES - 2) {
+        int spark_width = (COLS - 28) / 3;
+        if (spark_width > MHTOP_HIST_LEN) spark_width = MHTOP_HIST_LEN;
+        if (spark_width >= 8) {
+            print_at(row, 1, 4, "CPU ");
+            draw_sparkline(row, 5, hist->cpu, hist->count, hist->head,
+                           spark_width, CP_GREEN);
+            print_at(row, 7 + spark_width, 4, "GPU ");
+            draw_sparkline(row, 11 + spark_width, hist->gpu, hist->count,
+                           hist->head, spark_width, CP_CYAN);
+            print_at(row, 13 + 2 * spark_width, 4, "MEM ");
+            draw_sparkline(row, 17 + 2 * spark_width, hist->mem, hist->count,
+                           hist->head, spark_width, pressure_color);
+        }
+    }
     row += 2;
 
     if (row >= LINES - 1) {
@@ -298,18 +407,19 @@ void ui_render(UiState *ui, const CpuInfo *cpu, const GpuStats *gpu,
     }
 
     const char *direction = ui->sort_asc ? "^" : "v";
-    char header_pid[12], header_cpu[12], header_mem[12], header_cmd[16];
+    char header_pid[12], header_cpu[12], header_mem[12], header_disk[12], header_cmd[16];
     snprintf(header_pid, sizeof(header_pid), "PID%s", ui->sort_field == SORT_PID ? direction : "");
     snprintf(header_cpu, sizeof(header_cpu), "CPU%%%s", ui->sort_field == SORT_CPU ? direction : "");
     snprintf(header_mem, sizeof(header_mem), "FOOTPRT%s", ui->sort_field == SORT_MEM ? direction : "");
+    snprintf(header_disk, sizeof(header_disk), "DISK/s%s", ui->sort_field == SORT_DISK ? direction : "");
     snprintf(header_cmd, sizeof(header_cmd), "COMMAND%s", ui->sort_field == SORT_NAME ? direction : "");
 
-    int command_width = COLS - 50;
-    if (command_width < 1) command_width = 1;
+    int command_width = COLS > 59 ? COLS - 59 : 10;
     attron(COLOR_PAIR(CP_HEADER) | A_BOLD);
     print_at(row, 0, COLS,
-             "%-7s %-10s %4s %4s %7s %9s  %-*.*s",
-             header_pid, "USER", "THR", "ARCH", header_cpu, header_mem,
+             "%-7s %-10s %4s %-5s %7s %9s %7s  %-*.*s",
+             header_pid, "USER", "THR", "FLG", header_cpu, header_mem,
+             header_disk,
              command_width, command_width, header_cmd);
     attroff(COLOR_PAIR(CP_HEADER) | A_BOLD);
     row++;
@@ -322,8 +432,7 @@ void ui_render(UiState *ui, const CpuInfo *cpu, const GpuStats *gpu,
     }
     if (ui->scroll < 0) ui->scroll = 0;
 
-    int actual_command_width = COLS - 50;
-    if (actual_command_width < 1) actual_command_width = 1;
+    int actual_command_width = COLS > 59 ? COLS - 59 : 10;
     for (int i = 0; i < visible_rows && ui->scroll + i < nprocs; i++) {
         const ProcInfo *proc = &procs[ui->scroll + i];
         bool selected = ui->scroll + i == ui->selected;
@@ -343,22 +452,34 @@ void ui_render(UiState *ui, const CpuInfo *cpu, const GpuStats *gpu,
         }
 
         if (selected) attron(A_REVERSE);
-        if (proc->is_rosetta && !selected) attron(COLOR_PAIR(CP_ROSETTA) | A_BOLD);
+        char flags[6];
+        snprintf(flags, sizeof(flags), "%s%s",
+                 proc->is_rosetta ? "R2" : "N ",
+                 proc->prevents_sleep ? " S" : "  ");
+        if (proc->is_rosetta && !selected) {
+            attron(COLOR_PAIR(CP_ROSETTA) | A_BOLD);
+        } else if (proc->prevents_sleep && !selected) {
+            attron(COLOR_PAIR(CP_YELLOW) | A_BOLD);
+        }
         if (proc->metrics_available) {
+            char disk_rate[12];
+            format_rate(proc->disk_bps, disk_rate, sizeof(disk_rate));
             print_at(row + i, 0, COLS,
-                     "%-7d %-10.10s %4d %-4s %6.1f%% %7.1fMB  %-*.*s",
-                     proc->pid, proc->user, proc->threads,
-                     proc->is_rosetta ? "R2" : "NAT", proc->cpu_pct,
-                     (double)proc->mem_bytes / 1048576.0,
+                     "%-7d %-10.10s %4d %-5s %6.1f%% %7.1fMB %7s  %-*.*s",
+                     proc->pid, proc->user, proc->threads, flags, proc->cpu_pct,
+                     (double)proc->mem_bytes / 1048576.0, disk_rate,
                      actual_command_width, actual_command_width, command);
         } else {
             print_at(row + i, 0, COLS,
-                     "%-7d %-10.10s %4s %-4s %7s %9s  %-*.*s",
-                     proc->pid, proc->user, "-",
-                     proc->is_rosetta ? "R2" : "NAT", "-", "-",
+                     "%-7d %-10.10s %4s %-5s %7s %9s %7s  %-*.*s",
+                     proc->pid, proc->user, "-", flags, "-", "-", "-",
                      actual_command_width, actual_command_width, command);
         }
-        if (proc->is_rosetta && !selected) attroff(COLOR_PAIR(CP_ROSETTA) | A_BOLD);
+        if (proc->is_rosetta && !selected) {
+            attroff(COLOR_PAIR(CP_ROSETTA) | A_BOLD);
+        } else if (proc->prevents_sleep && !selected) {
+            attroff(COLOR_PAIR(CP_YELLOW) | A_BOLD);
+        }
         if (selected) attroff(A_REVERSE);
     }
 
@@ -381,12 +502,15 @@ void ui_render(UiState *ui, const CpuInfo *cpu, const GpuStats *gpu,
     } else {
         curs_set(0);
         print_at(LINES - 1, 1, COLS - 2,
-                 "[/]Filter%s%s  [t]Tree  [c/m/p/n]Sort  [K]Signal  [?]Help  [q]Quit  %s",
+                 "[/]Filter%s%s [Enter]Inspect [f]Freeze [t]Tree [c/m/d/p/n]Sort [K]Signal [?]Help [q]Quit %s",
                  ui->filter[0] ? ":" : "", ui->filter, ui->status_msg);
     }
 
     refresh();
     if (ui->show_help) draw_help_modal();
+    if (ui->show_inspect && nprocs > 0) {
+        draw_inspect_modal(&procs[ui->selected], detail);
+    }
 }
 
 bool ui_handle_input(UiState *ui, const ProcInfo *procs, int nprocs,
@@ -402,6 +526,14 @@ bool ui_handle_input(UiState *ui, const ProcInfo *procs, int nprocs,
 
     if (ui->show_help) {
         ui->show_help = false;
+        return true;
+    }
+
+    if (ui->show_inspect) {
+        if (ch == 27 || ch == 'i' || ch == '\n' || ch == '\r' ||
+            ch == KEY_ENTER || ch == 'q') {
+            ui->show_inspect = false;
+        }
         return true;
     }
 
@@ -490,10 +622,31 @@ bool ui_handle_input(UiState *ui, const ProcInfo *procs, int nprocs,
             break;
         case 'c': ui->sort_field = SORT_CPU; ui->view_dirty = true; break;
         case 'm': ui->sort_field = SORT_MEM; ui->view_dirty = true; break;
+        case 'd': ui->sort_field = SORT_DISK; ui->view_dirty = true; break;
         case 'p': ui->sort_field = SORT_PID; ui->view_dirty = true; break;
         case 'n': ui->sort_field = SORT_NAME; ui->view_dirty = true; break;
         case 'r': ui->sort_asc = !ui->sort_asc; ui->view_dirty = true; break;
         case 't': ui->tree_mode = !ui->tree_mode; ui->view_dirty = true; break;
+        case 'f': ui->frozen = !ui->frozen; break;
+        case 'i': case '\n': case '\r': case KEY_ENTER:
+            if (nprocs > 0) ui->show_inspect = true;
+            break;
+        case '+': case '=':
+            if (ui->refresh_ms > 200) {
+                ui->refresh_ms -= 200;
+                if (ui->refresh_ms < 200) ui->refresh_ms = 200;
+            }
+            snprintf(ui->status_msg, sizeof(ui->status_msg),
+                     "Refresh: %.1fs", ui->refresh_ms / 1000.0);
+            break;
+        case '-':
+            if (ui->refresh_ms < 5000) {
+                ui->refresh_ms += 200;
+                if (ui->refresh_ms > 5000) ui->refresh_ms = 5000;
+            }
+            snprintf(ui->status_msg, sizeof(ui->status_msg),
+                     "Refresh: %.1fs", ui->refresh_ms / 1000.0);
+            break;
         case '/': ui->filter_editing = true; break;
         case 'K': if (nprocs > 0) ui->kill_prompt = true; break;
         case '?': ui->show_help = true; break;

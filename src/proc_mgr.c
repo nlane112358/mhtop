@@ -1,5 +1,7 @@
 #include "proc_mgr.h"
 
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <errno.h>
 #include <libproc.h>
 #include <limits.h>
@@ -70,6 +72,101 @@ static int cmp_cache_by_pid(const void *a, const void *b) {
     return (pa > pb) - (pa < pb);
 }
 
+static int cmp_pid(const void *a, const void *b) {
+    pid_t pa = *(const pid_t *)a;
+    pid_t pb = *(const pid_t *)b;
+    return (pa > pb) - (pa < pb);
+}
+
+static bool assertion_prevents_sleep(CFArrayRef assertions) {
+    CFIndex count = CFArrayGetCount(assertions);
+    for (CFIndex i = 0; i < count; i++) {
+        CFTypeRef value = CFArrayGetValueAtIndex(assertions, i);
+        if (!value || CFGetTypeID(value) != CFDictionaryGetTypeID()) continue;
+        CFDictionaryRef dict = (CFDictionaryRef)value;
+        CFTypeRef type = CFDictionaryGetValue(dict, kIOPMAssertionTypeKey);
+        CFTypeRef level_value = CFDictionaryGetValue(dict, kIOPMAssertionLevelKey);
+        if (!type || CFGetTypeID(type) != CFStringGetTypeID() ||
+            !level_value || CFGetTypeID(level_value) != CFNumberGetTypeID()) {
+            continue;
+        }
+
+        int level = kIOPMAssertionLevelOff;
+        if (!CFNumberGetValue((CFNumberRef)level_value, kCFNumberIntType, &level) ||
+            level != kIOPMAssertionLevelOn) {
+            continue;
+        }
+
+        if (CFEqual(type, kIOPMAssertionTypePreventUserIdleSystemSleep) ||
+            CFEqual(type, kIOPMAssertionTypePreventSystemSleep) ||
+            CFEqual(type, kIOPMAssertionTypePreventUserIdleDisplaySleep) ||
+            CFEqual(type, kIOPMAssertionTypeNoIdleSleep) ||
+            CFEqual(type, kIOPMAssertionTypeNoDisplaySleep)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static pid_t *fetch_sleep_assertion_pids(int *out_count) {
+    *out_count = 0;
+    CFDictionaryRef assertions = NULL;
+    if (IOPMCopyAssertionsByProcess(&assertions) != kIOReturnSuccess || !assertions) {
+        return NULL;
+    }
+
+    CFIndex count = CFDictionaryGetCount(assertions);
+    if (count <= 0 || (uint64_t)count > SIZE_MAX / sizeof(pid_t)) {
+        CFRelease(assertions);
+        return NULL;
+    }
+
+    const void **keys = malloc((size_t)count * sizeof(*keys));
+    const void **values = malloc((size_t)count * sizeof(*values));
+    pid_t *pids = malloc((size_t)count * sizeof(*pids));
+    if (!keys || !values || !pids) {
+        free(keys);
+        free(values);
+        free(pids);
+        CFRelease(assertions);
+        return NULL;
+    }
+
+    CFDictionaryGetKeysAndValues(assertions, keys, values);
+    int active_count = 0;
+    for (CFIndex i = 0; i < count; i++) {
+        if (!keys[i] || !values[i] ||
+            CFGetTypeID(keys[i]) != CFNumberGetTypeID() ||
+            CFGetTypeID(values[i]) != CFArrayGetTypeID() ||
+            !assertion_prevents_sleep((CFArrayRef)values[i])) {
+            continue;
+        }
+
+        int pid_value = 0;
+        if (CFNumberGetValue((CFNumberRef)keys[i], kCFNumberIntType, &pid_value) &&
+            pid_value > 0) {
+            pids[active_count++] = (pid_t)pid_value;
+        }
+    }
+
+    free(keys);
+    free(values);
+    CFRelease(assertions);
+    if (active_count == 0) {
+        free(pids);
+        return NULL;
+    }
+
+    qsort(pids, (size_t)active_count, sizeof(*pids), cmp_pid);
+    *out_count = active_count;
+    return pids;
+}
+
+static bool pid_prevents_sleep(const pid_t *pids, int count, pid_t pid) {
+    if (!pids || count <= 0) return false;
+    return bsearch(&pid, pids, (size_t)count, sizeof(*pids), cmp_pid) != NULL;
+}
+
 static const ProcCacheEntry *find_cache_entry(const ProcCacheEntry *cache,
                                                int count, pid_t pid,
                                                uint64_t start_key) {
@@ -95,6 +192,10 @@ static int cmp_procs_r(void *thunk, const void *a, const void *b) {
         case SORT_MEM:
             if (pa->mem_bytes != pb->mem_bytes)
                 result = pa->mem_bytes > pb->mem_bytes ? -1 : 1;
+            break;
+        case SORT_DISK:
+            if (pa->disk_bps != pb->disk_bps)
+                result = pa->disk_bps > pb->disk_bps ? -1 : 1;
             break;
         case SORT_PID:
             if (pa->pid != pb->pid) result = pa->pid < pb->pid ? -1 : 1;
@@ -264,11 +365,15 @@ int proc_mgr_sample(ProcManager *mgr) {
     uint64_t now_ticks = mach_absolute_time();
     uint64_t wall_ns = mgr->prev_wall_ticks > 0 && now_ticks > mgr->prev_wall_ticks
                            ? mach_ticks_to_ns(now_ticks - mgr->prev_wall_ticks) : 0;
+    double wall_sec = wall_ns > 0 ? (double)wall_ns / 1e9 : 0.0;
+    int sleep_count = 0;
+    pid_t *sleep_pids = fetch_sleep_assertion_pids(&sleep_count);
 
     ProcInfo *raw = calloc(kinfo_count, sizeof(*raw));
     ProcCacheEntry *next_cache = calloc(kinfo_count, sizeof(*next_cache));
     if (!raw || !next_cache) {
         free(kinfo);
+        free(sleep_pids);
         free(raw);
         free(next_cache);
         return mgr->raw_count;
@@ -289,6 +394,7 @@ int proc_mgr_sample(ProcManager *mgr) {
         current.ppid = kinfo[i].kp_eproc.e_ppid;
         current.uid = kinfo[i].kp_eproc.e_ucred.cr_uid;
         current.is_rosetta = (kinfo[i].kp_proc.p_flag & P_TRANSLATED) != 0;
+        current.prevents_sleep = pid_prevents_sleep(sleep_pids, sleep_count, pid);
         strlcpy(current.user, lookup_username(mgr, current.uid), sizeof(current.user));
         strlcpy(current.name, kinfo[i].kp_proc.p_comm, sizeof(current.name));
 
@@ -298,6 +404,9 @@ int proc_mgr_sample(ProcManager *mgr) {
             extract_app_bundle(pid, current.app_bundle, sizeof(current.app_bundle));
         }
 
+        uint64_t current_disk_bytes = 0;
+        uint64_t current_wkups = 0;
+        bool rusage_available = false;
         struct proc_taskallinfo task_info;
         if (proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0, &task_info,
                          sizeof(task_info)) == (int)sizeof(task_info)) {
@@ -315,11 +424,30 @@ int proc_mgr_sample(ProcManager *mgr) {
                 current.cpu_pct = 100.0 * (double)delta_ns / (double)wall_ns;
             }
 
-            struct rusage_info_v2 usage;
-            if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&usage) == 0) {
-                current.mem_bytes = usage.ri_phys_footprint;
+            struct rusage_info_v4 usage4;
+            if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&usage4) == 0) {
+                current.mem_bytes = usage4.ri_phys_footprint;
+                current_disk_bytes = usage4.ri_diskio_bytesread +
+                                     usage4.ri_diskio_byteswritten;
+                current_wkups = usage4.ri_interrupt_wkups;
+                rusage_available = true;
+                if (cached && cached->rusage_available && wall_sec > 0.0) {
+                    if (current_disk_bytes >= cached->disk_bytes) {
+                        current.disk_bps =
+                            (double)(current_disk_bytes - cached->disk_bytes) / wall_sec;
+                    }
+                    if (current_wkups >= cached->wkups) {
+                        current.wkups_per_sec =
+                            (double)(current_wkups - cached->wkups) / wall_sec;
+                    }
+                }
             } else {
-                current.mem_bytes = task_info.ptinfo.pti_resident_size;
+                struct rusage_info_v2 usage2;
+                if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&usage2) == 0) {
+                    current.mem_bytes = usage2.ri_phys_footprint;
+                } else {
+                    current.mem_bytes = task_info.ptinfo.pti_resident_size;
+                }
             }
         }
 
@@ -327,11 +455,15 @@ int proc_mgr_sample(ProcManager *mgr) {
         entry->pid = pid;
         entry->start_key = start_key;
         entry->cpu_ticks = current.cpu_ticks;
+        entry->disk_bytes = current_disk_bytes;
+        entry->wkups = current_wkups;
         entry->metrics_available = current.metrics_available;
+        entry->rusage_available = rusage_available;
         strlcpy(entry->app_bundle, current.app_bundle, sizeof(entry->app_bundle));
         raw[count++] = current;
     }
 
+    free(sleep_pids);
     free(kinfo);
     qsort(next_cache, (size_t)count, sizeof(*next_cache), cmp_cache_by_pid);
 

@@ -1,3 +1,4 @@
+#include "proc_inspect.h"
 #include "proc_mgr.h"
 #include "sys_cpu.h"
 #include "sys_gpu.h"
@@ -27,6 +28,15 @@ static uint64_t monotonic_ms(void) {
     uint64_t ns = (uint64_t)(((__uint128_t)mach_absolute_time() *
                               timebase.numer) / timebase.denom);
     return ns / 1000000ULL;
+}
+
+static void history_push(MetricHistory *history, double cpu_pct,
+                         double gpu_pct, double mem_pct) {
+    history->cpu[history->head] = cpu_pct;
+    history->gpu[history->head] = gpu_pct;
+    history->mem[history->head] = mem_pct;
+    history->head = (history->head + 1) % MHTOP_HIST_LEN;
+    if (history->count < MHTOP_HIST_LEN) history->count++;
 }
 
 static void print_usage(const char *program) {
@@ -81,6 +91,9 @@ int main(int argc, char **argv) {
     GpuStats gpu = {0};
     MemStats memory = {0};
     PowerStats power = {0};
+    MetricHistory history = {0};
+    ProcDetail detail = {0};
+    pid_t detail_pid = 0;
     ProcInfo *processes = NULL;
     int process_count = 0;
     int total_processes = 0;
@@ -90,8 +103,9 @@ int main(int argc, char **argv) {
 
     while (keep_running) {
         uint64_t now_ms = monotonic_ms();
-        if (!have_sample ||
-            now_ms - last_sample_ms >= (uint64_t)ui.refresh_ms) {
+        bool sampled = false;
+        if (!have_sample || (!ui.frozen &&
+            now_ms - last_sample_ms >= (uint64_t)ui.refresh_ms)) {
             free(cpu.core_pcts);
             cpu.core_pcts = NULL;
 
@@ -101,8 +115,17 @@ int main(int argc, char **argv) {
             power_sample(&power);
             total_processes = proc_mgr_sample(&proc_manager);
 
+            uint64_t used_memory = memory.app_mem + memory.wired + memory.compressed;
+            double memory_pct = memory.total > 0
+                                    ? 100.0 * (double)used_memory / (double)memory.total
+                                    : 0.0;
+            history_push(&history, cpu.avg_pct,
+                         gpu.available ? (double)gpu.device_pct : 0.0,
+                         memory_pct);
+
             last_sample_ms = now_ms;
             have_sample = true;
+            sampled = true;
             ui.view_dirty = true;
             needs_redraw = true;
         }
@@ -116,9 +139,15 @@ int main(int argc, char **argv) {
             needs_redraw = true;
         }
 
+        if (ui.show_inspect && ui.selected_pid > 0 &&
+            (sampled || ui.selected_pid != detail_pid)) {
+            proc_inspect_fetch(ui.selected_pid, &detail);
+            detail_pid = ui.selected_pid;
+        }
+
         if (needs_redraw) {
-            ui_render(&ui, &cpu, &gpu, &memory, &power,
-                      processes, process_count, total_processes);
+            ui_render(&ui, &cpu, &gpu, &memory, &power, &history,
+                      processes, process_count, total_processes, &detail);
             needs_redraw = false;
         }
 
@@ -126,6 +155,7 @@ int main(int argc, char **argv) {
         if (!ui_handle_input(&ui, processes, process_count, &had_input)) {
             keep_running = 0;
         }
+        if (!ui.show_inspect) detail_pid = 0;
         if (had_input) needs_redraw = true;
     }
 
